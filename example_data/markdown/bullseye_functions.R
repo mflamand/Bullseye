@@ -1,4 +1,4 @@
-# Bullseye: multifactor fixed-effect editing analysis.
+# bullseye: multifactor fixed-effect editing analysis.
 # Supported families: betabin (requires aod), bin, quasibinomial.
 # Display names insert underscores between factor variables and levels.
 # Internal model coefficient names remain unchanged for selecting tests.
@@ -165,6 +165,147 @@
   list(rows = job$rows, b = b, se = se, p = p, status = status,
        diagnostics = do.call(rbind, dg))
 }
+
+#' Site-Level Differential Editing Analysis
+#'
+#' Fit binomial, quasibinomial, or beta-binomial models independently
+#' for editing sites. Supports fixed-effect multifactor designs,
+#' interactions, numeric covariates, and named linear contrasts.
+#'
+#' @param data_cov A data frame of coverage counts, with sites in rows
+#'   and samples in columns. Row names must be unique site identifiers.
+#'   An optional positive numeric column `n` supplies site multipliers.
+#' @param data_mut A data frame of mutation or edit counts with the same
+#'   site row names, in the same order, as `data_cov`. Mutation counts
+#'   must not exceed coverage.
+#' @param colData A data frame of sample metadata. Row names identify
+#'   samples and must match sample columns in the count tables.
+#' @param filter.col Optional metadata column used to subset samples.
+#' @param filter.with Value retained when subsetting by `filter.col`.
+#' @param min Numeric editing threshold between zero and one, on the
+#'   editing-fraction-times-`n` scale. Used to identify called samples
+#'   and by `filter.sites`.
+#' @param filter.sites Optional output filter. `NULL` retains all rows;
+#'   `"all"` requires pooled editing of at least `min` in at least one
+#'   summary group; `"called"` requires it in every summary group.
+#'   Applied after multiple-testing correction.
+#' @param dataset Optional data frame containing `chr`, `start`, `end`,
+#'   and `strand`. Analysis is restricted to sites with matching
+#'   `chr_start_end_strand` identifiers.
+#' @param design A one-sided fixed-effects formula, for example
+#'   `~ Genotype`, `~ Batch + Genotype`, or
+#'   `~ Batch + Genotype * Treatment`.
+#' @param min.cov Nonnegative per-sample coverage cutoff. The effective
+#'   cutoff is `min.cov * n` for each site.
+#' @param link Model family: `"betabin"`, `"bin"`, or `"quasibinomial"`.
+#'   Despite its name, this argument selects the family rather than
+#'   an arbitrary link function.
+#' @param numCores Positive integer number of worker processes.
+#'   A value of one runs serially.
+#' @param batchSize Positive integer maximum number of sites per
+#'   worker task.
+#' @param queueFactor Positive integer controlling the maximum number
+#'   of queued batches per worker in each bounded queue.
+#' @param diagnostics Logical. Include site-level fitting diagnostics.
+#' @param prefilter Logical. Apply coverage-only eligibility filtering
+#'   before fitting.
+#' @param min_replicates Positive integer minimum number of covered
+#'   samples required in every `group_var` level when `prefilter = TRUE`.
+#' @param betabin_control Named list of optimizer controls passed to
+#'   [aod::betabin()].
+#' @param betabin_phi_ini Optional initial beta-binomial dispersion.
+#'   Either `NULL` or a number strictly between zero and one.
+#' @param all_values Logical. Include detailed per-group count,
+#'   coverage, and called-sample summaries.
+#' @param verbose Logical. Print analysis counts and fit-status summaries.
+#' @param group_var Name of the categorical metadata variable used for
+#'   descriptive summaries and filtering. Required explicitly for
+#'   multifactor designs.
+#' @param test_coefficients Optional character vector of exact
+#'   design-matrix coefficient names to test. If both this argument
+#'   and `contrasts` are `NULL`, all non-intercept coefficients are tested.
+#' @param contrasts Optional named list of named numeric vectors defining
+#'   linear contrasts. Vector names identify design-matrix coefficients;
+#'   omitted weights are zero. Supply either `contrasts` or
+#'   `test_coefficients`, not both.
+#'
+#' @details
+#' The complete design matrix is constructed once and subset to the
+#' covered samples at each site. The global design and each fitted
+#' site-level design must be full rank, with positive residual degrees
+#' of freedom.
+#'
+#' Group editing summaries and empirical log2 fold changes are pooled,
+#' unadjusted quantities. Model coefficients, standard errors, and tests
+#' use the complete design.
+#'
+#' Each requested coefficient or contrast is tested using a
+#' one-degree-of-freedom chi-square Wald test. This also applies to
+#' quasibinomial fits.
+#'
+#' Benjamini-Hochberg correction is performed separately for each
+#' requested test across valid site-level p-values, before output
+#' filtering. Failed or excluded tests remain `NA`.
+#'
+#' Factor-coefficient output names contain an underscore between the
+#' variable and level, for example `Genotype_KO_coefficient`.
+#' Test selection still uses the original design-matrix name,
+#' for example `"GenotypeKO"`. Custom contrast labels are unchanged.
+#'
+#' Beta-binomial fitting requires the optional package \pkg{aod}.
+#' Mixed-effects syntax, offsets, and omnibus multi-degree-of-freedom
+#' tests are not supported.
+#'
+#' @return
+#' A data frame with one row per retained site. Includes site identifiers,
+#' site multipliers, pooled editing by summary group, empirical log2 fold
+#' changes, and coefficient, standard-error, p-value, and FDR columns for
+#' each requested test. Also includes `baseEdit` and `fit_status`.
+#'
+#' Optional columns contain detailed group summaries and fit diagnostics.
+#' Attributes `design_matrix`, `contrast_matrix`, `test_name_map`, and
+#' `run_summary` record the model and analysis configuration.
+#'
+#' @examples
+#' set.seed(1)
+#'
+#' meta <- data.frame(
+#'   Genotype = factor(
+#'     rep(c("WT", "KO"), each = 4),
+#'     levels = c("WT", "KO")
+#'   ),
+#'   Batch = factor(rep(c("B1", "B2"), 4)),
+#'   row.names = paste0("S", seq_len(8))
+#' )
+#'
+#' coverage <- matrix(
+#'   100,
+#'   nrow = 5,
+#'   ncol = 8,
+#'   dimnames = list(paste0("site", seq_len(5)), rownames(meta))
+#' )
+#'
+#' mutation <- matrix(
+#'   rbinom(40, size = 100, prob = 0.1),
+#'   nrow = 5,
+#'   dimnames = dimnames(coverage)
+#' )
+#'
+#' result <- bullseye(
+#'   data_cov = as.data.frame(coverage),
+#'   data_mut = as.data.frame(mutation),
+#'   colData = meta,
+#'   design = ~ Batch + Genotype,
+#'   group_var = "Genotype",
+#'   test_coefficients = "GenotypeKO",
+#'   link = "bin",
+#'   numCores = 1,
+#'   verbose = FALSE
+#' )
+#'
+#' names(result)
+#'
+#' @export
 
 bullseye <- function(data_cov, data_mut, colData = NULL,
                      filter.col = NULL, filter.with = NULL,
